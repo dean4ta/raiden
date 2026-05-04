@@ -35,6 +35,29 @@ from i2rt.robots.utils import GripperType  # noqa: E402
 from raiden.robot._jparse import jparse_step  # noqa: E402
 from raiden.robot.footpedal import try_open_footpedal  # noqa: E402
 
+import json as _json
+from raiden._config import LEADER_OFFSET_CONFIG as _LEADER_OFFSET_CONFIG
+
+
+def _load_leader_yaw_offsets():
+    """Load per-side leader base yaw offsets from config file."""
+    try:
+        with open(_LEADER_OFFSET_CONFIG) as f:
+            data = _json.load(f)
+        offsets = {"left": float(data.get("left", 0.0)), "right": float(data.get("right", 0.0))}
+        if any(v != 0.0 for v in offsets.values()):
+            print(f"  Leader yaw offsets: left={offsets['left']:.4f} right={offsets['right']:.4f} rad")
+        return offsets
+    except FileNotFoundError:
+        return {"left": 0.0, "right": 0.0}
+
+
+def _apply_leader_offset(leader_joints, offset):
+    """Apply yaw offset to joint 0, wrapping to [-pi, pi]."""
+    corrected = leader_joints.copy()
+    corrected[0] = ((corrected[0] + offset + np.pi) % (2 * np.pi)) - np.pi
+    return corrected
+
 # Patch CanInterface to store self.channel, which PassiveEncoderReader needs
 # but CanInterface never set it (DMChainCanInterface does, but not CanInterface).
 _orig_can_interface_init = CanInterface.__init__
@@ -60,7 +83,7 @@ __all__ = [
 
 # Default home positions
 FOLLOWER_HOME_POS = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])  # 6 joints + gripper
-LEADER_HOME_POS = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])  # 6 joints only
+LEADER_HOME_POS = np.array([1.5707963267948966, 0.0, 0.0, 0.0, 0.0, 0.0])  # 6 joints only
 
 # Follower PD gains — explicitly defined so recording, replay, and serving all
 # use identical control parameters regardless of i2rt defaults.
@@ -418,6 +441,9 @@ class RobotController:
             "right": None,
             "left": None,
         }
+
+        # Per-side leader base yaw offsets (for mounting rotation correction)
+        self._leader_yaw_offsets = _load_leader_yaw_offsets()
 
     def check_can_interfaces(self) -> bool:
         """Check if required CAN interfaces are available"""
@@ -919,9 +945,13 @@ class RobotController:
                 leader_pos, _ = leader.get_info()
                 leader.command_joint_pos(leader_pos[:6])
 
+                # Apply mounting yaw offset for follower command
+                yaw_offset = self._leader_yaw_offsets.get(side, 0.0)
+                corrected_joints = _apply_leader_offset(leader_pos[:6], yaw_offset)
+
                 # Gripper control: map leader encoder (0–1) directly to follower.
                 follower_gripper_cmd = float(np.clip(leader_pos[6], 0.0, 1.0))
-                follower_cmd = np.append(leader_pos[:6], follower_gripper_cmd)
+                follower_cmd = np.append(corrected_joints, follower_gripper_cmd)
 
                 follower.command_joint_pos(follower_cmd)
                 self._last_commanded_pos[side] = follower_cmd
